@@ -1,23 +1,42 @@
 import arcade
 import random
 import math
-import time
+from PIL import Image
+import numpy as np
 
 from config import (
     SCREEN_WIDTH, SCREEN_HEIGHT, SCREEN_TITLE,
     LANES, LANE_WIDTH,   # LANE_WIDTH se mantiene importado por compatibilidad con FallingWord
     HITBOX_HEIGHT, HITBOX_Y,
-    START_LIVES,
     BASE_FALL_SPEED
 )
 
 from utils.loader import load_data
-from game.states import STATE_START, STATE_MENU, STATE_GAME, STATE_GAMEOVER, STATE_PAUSE
-from game.falling_word import FallingWord
+from game.states import STATE_START, STATE_MENU, STATE_GAME, STATE_GAMEOVER
+from game.falling_word import FallingWord, LANE_COLORS, LANE_LETTERS
 
 
-# NUEVO: settings de dificultad (archivo limpio separado)
+def _rr_fill(cx, cy, w, h, r, color):
+    """Rounded rect filled — sin artefactos."""
+    r = min(r, w / 2, h / 2)
+    hw, hh = w / 2, h / 2
+    # Barra horizontal central
+    arcade.draw_lrbt_rectangle_filled(cx - hw, cx + hw, cy - hh + r, cy + hh - r, color)
+    # Barra vertical central
+    arcade.draw_lrbt_rectangle_filled(cx - hw + r, cx + hw - r, cy - hh, cy + hh, color)
+    # 4 esquinas circulares exactas
+    arcade.draw_circle_filled(cx - hw + r, cy - hh + r, r, color)
+    arcade.draw_circle_filled(cx + hw - r, cy - hh + r, r, color)
+    arcade.draw_circle_filled(cx - hw + r, cy + hh - r, r, color)
+    arcade.draw_circle_filled(cx + hw - r, cy + hh - r, r, color)
+
+
+def _rr_border(cx, cy, w, h, r, border_color, lw=2):
+    """Borde sólido: dibuja exterior (color borde) y luego interior (blanco puro)."""
+    _rr_fill(cx, cy, w + lw * 2, h + lw * 2, r + lw, border_color)
+    _rr_fill(cx, cy, w, h, r, (255, 255, 255))
 from game.difficulty import get_difficulty_settings
+from game.particles import ParticleSystem
 
 
 class GrammarGame(arcade.Window):
@@ -27,7 +46,15 @@ class GrammarGame(arcade.Window):
         # Pantalla completa por defecto (puedes quitarlo si quieres)
         self.set_fullscreen(True)
 
-        arcade.set_background_color(arcade.color.BLACK)
+        self.bg_sprite_list = None
+        self._build_gradient_bg()
+
+        # Botones de pantalla de inicio (se calculan en on_resize también)
+        self._start_btn_play = None
+        self._start_btn_quit = None
+        self._init_start_buttons()
+
+        arcade.set_background_color((225, 225, 240))
 
         # Inicia en pantalla de titulo
         self.current_state = STATE_START
@@ -40,12 +67,40 @@ class GrammarGame(arcade.Window):
         self.current_wave_idx = 0
 
         self.score = 0
-        self.lives = START_LIVES
+        self.combo = 0
+        self.lives = 6
         self.constructed_sentence = ""
+        self.sentence_preview_timer = 0.0   # segundos restantes de preview
+
+        # ── Tracking de partida ──
+        self.hits      = 0   # fases correctas
+        self.errors    = 0   # errores totales
+        self.max_combo = 0   # combo máximo alcanzado
+
+        # ── Textos HUD cacheados (arcade.Text es ~10x más rápido que draw_text) ──
+        self._txt_spanish  = arcade.Text("", 20, 0, (60, 70, 100), 18)
+        self._txt_english  = arcade.Text("", 20, 0, (70, 130, 200), 20, bold=True)
+        self._txt_score    = arcade.Text("", 0,  0, (70, 130, 200), 18)
+        self._txt_combo    = arcade.Text("", 0,  0, (180, 185, 200), 16, bold=False)
+        self._txt_lives    = arcade.Text("", 20, 0, (220, 80, 90),  18, bold=True)
 
         # Flash feedback
         self.flash_alpha = 0
         self.flash_color = arcade.color.GREEN
+
+        # ── Efectos visuales de combo ──
+        self.combo_tier    = 0
+        self.pulse_t       = 0.0
+        self.ambient_timer = 0
+
+        # Screen shake
+        self.shake_frames = 0       # frames restantes de shake
+        self.shake_magnitude = 8    # píxeles máx de desplazamiento
+        self.shake_x = 0
+        self.shake_y = 0
+
+        # Partículas
+        self.particle_system = ParticleSystem()
 
         # --- MENU CONFIG ---
         self.selected_difficulty = "facil"          # ids de UI
@@ -62,44 +117,55 @@ class GrammarGame(arcade.Window):
 
         self.menu_buttons = []
         self.start_button = None
+        self.menu_back_button = None
         self.menu_y = {}
+        self._result_btn_back   = None
+        self._result_btn_retry  = None
 
         self._init_menu_layout()
+        self._init_result_buttons()
 
     # -------------------------
     # RESIZE
     # -------------------------
     def on_resize(self, width, height):
         super().on_resize(width, height)
+        self._build_gradient_bg()
+        self._init_start_buttons()
+        self._init_result_buttons()
         self._init_menu_layout()
 
     # -------------------------
     # DIFFICULTY HELPERS
     # -------------------------
-    def _difficulty_ui_to_settings_key(self) -> str:
-        """
-        Convierte tu ID de UI (facil/normal/dificil) a la llave que usa difficulty.py
-        """
-        mapping = {
-            "facil": "Easy",
-            "normal": "Normal",
-            "dificil": "Hard",
-        }
-        return mapping.get(self.selected_difficulty, "Easy")
-
     def apply_difficulty_settings(self):
         """
-        Aplica SOLO al iniciar la partida (cuando el jugador ya seleccionó en el menú).
-        Cambia gameplay REAL: velocidad y hitbox.
+        Aplica SOLO al iniciar la partida.
+        Delega completamente en difficulty.py como fuente de verdad.
         """
-        # Reset a base (Fácil)
-        self.fall_speed = self.base_fall_speed
-        self.hitbox_height = self.base_hitbox_height
+        settings = get_difficulty_settings(self.selected_difficulty)
+        self.fall_speed = self.base_fall_speed * settings.fall_speed_multiplier
+        self.hitbox_height = self.base_hitbox_height * settings.hitbox_scale
+        self.lives = settings.lives
 
-        # ✅ Actualización: Normal = +3% velocidad, hitbox -25%
-        if self.selected_difficulty == "normal":
-            self.fall_speed *= 1.70        # +70% velocidad
-            self.hitbox_height *= 0.75     # 25% más pequeña
+    def _update_combo_tier(self):
+        """Actualiza el tier visual segun el combo actual."""
+        if self.combo >= 6:
+            self.combo_tier = 2
+        elif self.combo >= 3:
+            self.combo_tier = 1
+        else:
+            self.combo_tier = 0
+
+    def _update_speed_by_combo(self):
+        """
+        Recalcula fall_speed según dificultad + combo actual.
+        Incremento leve: +5% por nivel de combo sobre la velocidad base de dificultad.
+        Ej: combo 3 → ×1.15, combo 6 → ×1.30
+        """
+        settings = get_difficulty_settings(self.selected_difficulty)
+        base_speed = self.base_fall_speed * settings.fall_speed_multiplier
+        self.fall_speed = base_speed * (1 + self.combo * 0.05)
 
     # -------------------------
     # GAME FLOW
@@ -112,15 +178,28 @@ class GrammarGame(arcade.Window):
 
         self.current_sentences = [
             s for s in self.game_data
-            if s.get("tense") == tense and s.get("category") == category
+            if s.get("tense") == tense
+            and s.get("category") == category
+            and s.get("difficulty") == self.selected_difficulty
         ]
+
+        random.shuffle(self.current_sentences)
 
         self.current_sentence_idx = 0
         self.current_wave_idx = 0
         self.score = 0
-        self.lives = START_LIVES
+        self.combo = 0
+        self.combo_tier    = 0
+        self.pulse_t       = 0.0
+        self.ambient_timer = 0
+        self.hits      = 0
+        self.errors    = 0
+        self.max_combo = 0
+        # self.lives ya fue seteado por apply_difficulty_settings() al inicio de setup_game
         self.constructed_sentence = ""
+        self.sentence_preview_timer = 0.0
         self.word_list = arcade.SpriteList()
+        self.particle_system.clear()
 
         # Si no hay oraciones, termina de forma clara (evita pantalla “vacía”)
         if not self.current_sentences:
@@ -139,7 +218,14 @@ class GrammarGame(arcade.Window):
 
         if self.current_wave_idx == 0:
             self.constructed_sentence = ""
+            # ── Preview de oración nueva: 2 segundos antes de spawnear ──
+            self.sentence_preview_timer = 2.0
+            return  # las palabras se spawnean cuando el timer llega a 0
 
+        self._do_spawn_wave()
+
+    def _do_spawn_wave(self):
+        """Spawea las palabras del wave actual."""
         sentence = self.current_sentences[self.current_sentence_idx]
         wave = sentence["waves"][self.current_wave_idx]
 
@@ -149,312 +235,614 @@ class GrammarGame(arcade.Window):
 
         random.shuffle(options)
 
-        # Crea exactamente 4 palabras (una por carril)
         for i, option in enumerate(options):
             word = FallingWord(option["text"], i + 1, option["correct"])
-
-            # ✅ Velocidad real según dificultad
             word.change_y = -self.fall_speed
-
             self.word_list.append(word)
 
     # -------------------------
     # DRAW
+    # -------------------------
     def on_draw(self):
         self.clear()
 
-        # --- 1. MÁQUINA DE ESTADOS VISUAL (Una sola cadena de if/elif) ---
+        # Degradado pastel simulado (esquinas semitransparentes sobre base)
+        self._draw_gradient_bg()
+
+        # Calcular offset de shake para draw_gameplay
+        if self.shake_frames > 0:
+            self.shake_x = random.randint(-self.shake_magnitude, self.shake_magnitude)
+            self.shake_y = random.randint(-self.shake_magnitude, self.shake_magnitude)
+        else:
+            self.shake_x = 0
+            self.shake_y = 0
+
         if self.current_state == STATE_START:
             self.draw_start()
         elif self.current_state == STATE_MENU:
             self.draw_menu()
         elif self.current_state == STATE_GAME:
             self.draw_gameplay()
-        elif self.current_state == STATE_PAUSE:
-            self.draw_gameplay()    # Dibujamos el juego de fondo...
-            self.draw_pause_menu()  # ...y le ponemos el cartel de pausa encima
         elif self.current_state == STATE_GAMEOVER:
             self.draw_gameover()
 
-        # --- 2. EFECTOS ESPECIALES (Se dibujan encima de cualquier pantalla) ---
         # Flash overlay
         if self.flash_alpha > 0:
             safe_color = (*self.flash_color[:3], int(self.flash_alpha))
             arcade.draw_lrbt_rectangle_filled(0, self.width, 0, self.height, safe_color)
 
-        # --- 3. BOTÓN "X" GLOBAL DE SALIDA ---
-        # Se dibuja al final para que siempre esté por encima de todo
-        cx = self.width - 30
-        cy = self.height - 30
-        
-        # Calculamos los bordes para un cuadro perfecto de 40x40 píxeles
-        arcade.draw_lrbt_rectangle_filled(cx - 20, cx + 20, cy - 20, cy + 20, arcade.color.CRIMSON)
-        arcade.draw_lrbt_rectangle_outline(cx - 20, cx + 20, cy - 20, cy + 20, arcade.color.WHITE, 2)
-        
-        # Agregamos "Arial" para evitar el crash del motor de texto en Windows
-        arcade.draw_text(
-            "X", cx, cy, 
-            arcade.color.WHITE, 20, 
-            anchor_x="center", anchor_y="center", bold=True,
-            font_name="Arial"
-        )
+    def _build_gradient_bg(self):
+        """
+        Genera un gradiente pastel pixel-perfect con PIL y lo convierte a sprite de Arcade.
+        Esquina sup-izq: lavanda rosa → centro: blanco cremoso → inf-der: azul melocotón.
+        """
+        W, H = self.width, self.height
+        if W <= 0 or H <= 0:
+            return
+
+        # Colores de las 4 esquinas (R,G,B) — más vibrantes
+        tl = np.array([210, 175, 235], dtype=np.float32)   # lavanda rosa fuerte
+        tr = np.array([250, 200, 185], dtype=np.float32)   # melocotón vivo
+        bl = np.array([175, 215, 250], dtype=np.float32)   # azul cielo
+        br = np.array([185, 245, 225], dtype=np.float32)   # menta verde
+
+        xs = np.linspace(0, 1, W, dtype=np.float32)
+        ys = np.linspace(0, 1, H, dtype=np.float32)
+        xg, yg = np.meshgrid(xs, ys)
+
+        # Interpolación bilineal
+        r = ((1 - xg) * (1 - yg) * tl[0] + xg * (1 - yg) * tr[0] +
+             (1 - xg) * yg       * bl[0] + xg * yg       * br[0])
+        g = ((1 - xg) * (1 - yg) * tl[1] + xg * (1 - yg) * tr[1] +
+             (1 - xg) * yg       * bl[1] + xg * yg       * br[1])
+        b = ((1 - xg) * (1 - yg) * tl[2] + xg * (1 - yg) * tr[2] +
+             (1 - xg) * yg       * bl[2] + xg * yg       * br[2])
+
+        arr = np.stack([r, g, b], axis=2).astype(np.uint8)
+        img = Image.fromarray(arr, "RGB").transpose(Image.FLIP_TOP_BOTTOM).convert("RGBA")
+
+        tex = arcade.Texture(image=img)
+        sprite = arcade.Sprite()
+        sprite.texture = tex
+        sprite.center_x = W / 2
+        sprite.center_y = H / 2
+        self.bg_sprite_list = arcade.SpriteList()
+        self.bg_sprite_list.append(sprite)
+
+    def _draw_gradient_bg(self):
+        if self.bg_sprite_list:
+            self.bg_sprite_list.draw()
+
+    def _init_start_buttons(self):
+        W, H = self.width, self.height
+        cx = W / 2
+        bw = min(int(W * 0.28), 340)
+        bh = max(int(H * 0.075), 54)
+        r = bh / 2
+        y_play = H * 0.34
+        y_quit = H * 0.22
+        self._start_btn_play = (cx - bw/2, cx + bw/2, y_play - bh/2, y_play + bh/2)
+        self._start_btn_quit = (cx - bw/2, cx + bw/2, y_quit - bh/2, y_quit + bh/2)
 
     def draw_start(self):
         W, H = self.width, self.height
-        cx, cy = W / 2, H / 2
+        cx = W / 2
 
-        # 1. Fondo colorido y alegre (Azul cielo oscuro en RGB para evitar errores)
-        arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (34, 64, 104))
+        # ── Título grande bicolor ──
+        title_size = int(max(H * 0.088, 48))
+        t1 = arcade.Text("GRAMMAR", 0, 0, (25, 35, 75),  title_size, bold=True)
+        t2 = arcade.Text("FLOW",    0, 0, (60, 185, 195), title_size, bold=True)
+        total_w = t1.content_width + t2.content_width
+        tx = cx - total_w / 2
+        title_y = H * 0.75
 
-        # 2. Título con efecto de sombra (Drop Shadow)
-        title_size = int(max(H * 0.09, 45))
-        # Sombra (negra, desplazada unos píxeles hacia abajo y derecha)
-        arcade.draw_text("GrammarFlow", cx + 4, cy + H * 0.10 - 4, arcade.color.BLACK_LEATHER_JACKET, title_size, anchor_x="center", bold=True, font_name="Arial")
-        # Texto principal (Amarillo vibrante)
-        arcade.draw_text("GrammarFlow", cx, cy + H * 0.10, arcade.color.YELLOW, title_size, anchor_x="center", bold=True, font_name="Arial")
+        arcade.draw_text("GRAMMAR", tx, title_y,
+                         (25, 35, 75), title_size, bold=True)
+        arcade.draw_text("FLOW", tx + t1.content_width, title_y,
+                         (60, 185, 195), title_size, bold=True)
 
-        # 3. Efecto de texto que "palpita" usando matemáticas
-        pulse = (math.sin(time.time() * 5) + 1) / 2  # Oscila entre 0 y 1
-        alpha = int(100 + 155 * pulse) # Transparencia que sube y baja
-        color_pulsante = (*arcade.color.WHITE[:3], alpha)
-
+        # Subtítulo
         arcade.draw_text(
-            "Presiona Enter para jugar", 
-            cx, cy - H * 0.05, 
-            color_pulsante, 
-            int(max(H * 0.025, 18)), 
-            anchor_x="center", bold=True, font_name="Arial"
+            "Master English at the rhythm of the game",
+            cx, title_y - title_size - 8,
+            (100, 110, 135), int(max(H * 0.024, 14)),
+            anchor_x="center"
         )
+
+        # ── Ilustración: mini carriles intercalados ──
+        card_w = min(W * 0.14, 165)
+        card_h = card_w * 0.90
+        card_cx = cx
+        card_cy = H * 0.52
+
+        # Card blanca
+        _rr_fill(card_cx, card_cy, card_w, card_h, 16, (255, 255, 255, 245))
+
+        col_colors = [(60, 185, 195), (50, 200, 100), (230, 175, 45), (220, 70, 120)]
+        n = 4
+        col_w = card_w * 0.16
+        col_h = card_h * 0.68
+        gap   = (card_w - n * col_w) / (n + 1)
+        dot_r = col_w * 0.38
+
+        for i, c in enumerate(col_colors):
+            lx = card_cx - card_w / 2 + gap + i * (col_w + gap) + col_w / 2
+            offset = card_h * 0.06 if i % 2 == 0 else -card_h * 0.06
+            ly = card_cy + offset
+            _rr_fill(lx, ly, col_w, col_h, col_w * 0.35, (30, 38, 65))
+            arcade.draw_circle_filled(lx, ly - col_h * 0.26, dot_r, c)
+
+        # ── Botón JUGAR ──
+        l, r, b, t = self._start_btn_play
+        bw, bh = r - l, t - b
+        bcx, bcy = (l + r) / 2, (b + t) / 2
+        _rr_fill(bcx, bcy, bw, bh, bh / 2, (240, 185, 40))
+        arcade.draw_text("▶   PLAY!", bcx, bcy,
+                         (45, 35, 5), int(max(H * 0.030, 18)),
+                         anchor_x="center", anchor_y="center", bold=True)
+
+        # ── Botón SALIR (más pequeño) ──
+        l2, r2, b2, t2 = self._start_btn_quit
+        bw2 = (r2 - l2) * 0.65
+        bh2 = (t2 - b2) * 0.78
+        bcx2, bcy2 = (l2 + r2) / 2, (b2 + t2) / 2
+        _rr_fill(bcx2, bcy2, bw2, bh2, bh2 / 2, (155, 160, 175))
+        arcade.draw_text("→  QUIT", bcx2, bcy2,
+                         (255, 255, 255), int(max(H * 0.022, 13)),
+                         anchor_x="center", anchor_y="center", bold=True)
 
     def draw_menu(self):
         W, H = self.width, self.height
         cx = W / 2
 
-        # --- FONDO DEL MENÚ (Se dibuja PRIMERO para no tapar el texto) ---
-        arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (34, 64, 104))
+        # ── Card blanca grande y centrada ──
+        card_w = min(W * 0.82, 920)
+        card_h = H * 0.90
+        card_cx = cx
+        card_cy = H * 0.50
 
-        # --- Título con el mismo estilo del Start ---
+        _rr_fill(card_cx, card_cy, card_w, card_h, 28, (255, 255, 255, 240))
+
+        # ── Título centrado ──
+        title_y = card_cy + card_h / 2 - card_h * 0.11
         title_size = int(max(H * 0.055, 28))
-        arcade.draw_text("GrammarFlow", cx + 2, H * 0.86 - 2, arcade.color.BLACK_LEATHER_JACKET, title_size, anchor_x="center", bold=True, font_name="Arial")
-        arcade.draw_text("GrammarFlow", cx, H * 0.86, arcade.color.YELLOW, title_size, anchor_x="center", bold=True, font_name="Arial")
-        
+        # Medir ancho de "Grammar" para centrar el conjunto
+        t1 = arcade.Text("Grammar", 0, 0, (25, 35, 75), title_size, bold=True)
+        t2 = arcade.Text("Flow",    0, 0, (70, 145, 215), title_size, bold=True)
+        total_w = t1.content_width + t2.content_width
+        x_grammar = cx - total_w / 2
+
+        arcade.draw_text("Grammar", x_grammar, title_y,
+                         (25, 35, 75), title_size, bold=True)
+        arcade.draw_text("Flow", x_grammar + t1.content_width, title_y,
+                         (70, 145, 215), title_size, bold=True)
+
         arcade.draw_text(
-            "CONFIGURACIÓN DE PARTIDA",
-            cx,
-            H * 0.81,
-            arcade.color.LIGHT_GRAY, # Gris claro contrasta mejor con azul
-            int(max(H * 0.018, 12)),
-            anchor_x="center",
-            font_name="Arial"
+            "GAME SETTINGS",
+            cx, title_y - title_size - 6,
+            (175, 178, 192), int(max(H * 0.018, 11)),
+            anchor_x="center"
         )
 
-        # --- Labels alineados con filas reales ---
-        y_diff = self.menu_y.get("difficulty", H * 0.62)
-        y_tense = self.menu_y.get("tense", H * 0.42)
-        y_theme = self.menu_y.get("theme", H * 0.23)
+        # ── Labels todos en gris ──
+        y_diff  = self.menu_y.get("difficulty", H * 0.62)
+        y_tense = self.menu_y.get("tense",      H * 0.42)
+        y_theme = self.menu_y.get("theme",       H * 0.23)
 
-        label_size = int(max(H * 0.018, 12))
-        label_offset = int(max(H * 0.06, 38))
+        lsize = int(max(H * 0.018, 12))
+        loff  = int(max(H * 0.044, 28))
+        gray  = (110, 113, 130)
 
-        # Cambiamos a letras blancas y en negrita para que destaquen
-        arcade.draw_text("DIFICULTAD", cx, y_diff + label_offset, arcade.color.WHITE, label_size, anchor_x="center", bold=True, font_name="Arial")
-        arcade.draw_text("TIEMPO GRAMATICAL", cx, y_tense + label_offset, arcade.color.WHITE, label_size, anchor_x="center", bold=True, font_name="Arial")
-        arcade.draw_text("TEMA", cx, y_theme + label_offset, arcade.color.WHITE, label_size, anchor_x="center", bold=True, font_name="Arial")
+        for label, y in [("DIFFICULTY", y_diff), ("TENSE", y_tense), ("TOPIC", y_theme)]:
+            arcade.draw_text(label, cx, y + loff, gray, lsize, anchor_x="center", bold=True)
 
-        # Botones de opciones
         for btn in self.menu_buttons:
             self._draw_button(btn)
 
-        # Botón empezar
         self._draw_start_button()
 
-        # Pie
         arcade.draw_text(
-            "Disponible: Fácil/Normal • Presente • Comida / Separación de residuos",
-            cx,
-            H * 0.05,
-            arcade.color.LIGHT_GRAY,
-            int(max(H * 0.016, 11)),
-            anchor_x="center",
-            font_name="Arial"
+            "Available: Easy/Normal • Present • Food / Waste sorting / Psychometric",
+            cx, card_cy - card_h / 2 + 14,
+            (185, 188, 200), int(max(H * 0.015, 10)),
+            anchor_x="center"
         )
-        
+
     def draw_gameplay(self):
         W, H = self.width, self.height
+        ox, oy = self.shake_x, self.shake_y
+
         lane_width = W / LANES
 
-        # --- 1. FONDO Y CARRILES (Estilo Piano Tiles) ---
-        arcade.draw_lrbt_rectangle_filled(0, W, 0, H, arcade.color.EERIE_BLACK)
+        # ── 0. Efectos visuales de combo tier ──
+        if self.combo_tier == 1:
+            # Tier 1: tinte cyan suave pulsante, sin bordes
+            tint_a = int(30 + 15 * math.sin(self.pulse_t))
+            arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (60, 200, 230, tint_a))
+        elif self.combo_tier == 2:
+            # Tier 2: igual que tier 1 pero amarillo/dorado suave
+            tint_a = int(32 + 18 * math.sin(self.pulse_t))
+            arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (60, 200, 230, tint_a))
 
-        for i in range(LANES):
-            x_left = i * lane_width
-            x_right = (i + 1) * lane_width
+        # ── 1. Separadores de carriles + tinte de color por carril ──
+        from game.falling_word import LANE_COLORS, LANE_LETTERS
+        lane_line_w = 5 if self.combo_tier == 2 else (3 if self.combo_tier == 1 else 1)
+        lane_line_alpha = int(180 + 70 * abs(math.sin(self.pulse_t))) if self.combo_tier > 0 else 120
+        for i in range(1, LANES):
+            x = i * lane_width + ox
+            arcade.draw_line(x, oy, x, H + oy, (200, 200, 215, lane_line_alpha), lane_line_w)
+
+        lane_tint = int(18 + 22 * abs(math.sin(self.pulse_t))) if self.combo_tier == 2 else (12 if self.combo_tier == 1 else 18)
+        for lane in range(1, LANES + 1):
+            color = LANE_COLORS[lane]
+            lx0 = (lane - 1) * lane_width + ox
+            lx1 = lane * lane_width + ox
+            arcade.draw_lrbt_rectangle_filled(lx0, lx1, oy, H + oy, (*color, lane_tint))
+
+        # ── 2. UI superior — textos cacheados ──
+        if self.current_sentence_idx < len(self.current_sentences):
+            sentence_data = self.current_sentences[self.current_sentence_idx]
             
-            # Alternar entre dos grises muy oscuros para efecto "tecla"
-            bg_color = (20, 20, 20) if i % 2 == 0 else (30, 30, 30)
-            arcade.draw_lrbt_rectangle_filled(x_left, x_right, 0, H, bg_color)
-            
-            # Línea divisoria sutil
-            arcade.draw_line(x_right, 0, x_right, H, (50, 50, 50), 1)
+            # --- NUEVA LÓGICA PARA EL TEST PSICOTÉCNICO ---
+            if self.selected_theme == "atencion":
+                self._txt_spanish.text = f"Reto: {sentence_data.get('spanish', '')}"
+                self._txt_spanish.x = 20 + ox
+                self._txt_spanish.y = H - 40 + oy
+                self._txt_spanish.draw()
+                
+                pista = sentence_data.get("english", "¡Concéntrate al máximo!")
+                self._txt_english.text = f"Pista: {pista}"
+                self._txt_english.color = (150, 150, 150)
+                self._txt_english.x = 20 + ox
+                self._txt_english.y = H - 70 + oy
+                self._txt_english.draw()
 
-        # --- 2. LA HITBOX LUMINOSA ---
-        bottom_y = HITBOX_Y - self.hitbox_height / 2
-        top_y = HITBOX_Y + self.hitbox_height / 2
-        
-        # Rectángulo translúcido y línea brillante
-        arcade.draw_lrbt_rectangle_filled(0, W, bottom_y, top_y, (255, 255, 255, 20))
-        arcade.draw_line(0, top_y, W, top_y, arcade.color.CYAN, 3)
+                # --- NUEVO: Renderizado de la imagen central de la pregunta (ESCALADA) ---
+                img_path = sentence_data.get("question_image")
+                if img_path:
+                    # Configuración de escala y posiciones
+                    q_scale = 0.5 
+                    y_header_end = H - 100 + oy 
+                    
+                    q_base_w = min(W * 0.70, 800)
+                    q_base_h = min(H * 0.25, 220)
+                    q_base_cx = W / 2 + ox
+                    q_base_cy = y_header_end - q_base_h / 2 - 10
+                    
+                    q_card_w = q_base_w * q_scale
+                    q_card_h = q_base_h * q_scale * 0.8
+                    q_card_cx = q_base_cx
+                    q_card_cy = q_base_cy + q_base_h * 0.2
 
-        # --- 3. DIBUJAR PALABRAS ---
-        # Se dibujan antes que la interfaz para que pasen por "debajo" de los textos superiores
+                    # 2. Dibujamos el texto dentro de la tarjeta
+                    q_font_size = int(22 * q_scale)
+                    arcade.draw_text("¿Qué figura geométrica sigue en la serie?",
+                                     q_card_cx, q_card_cy - q_card_h * 0.35,
+                                     (30, 40, 80), q_font_size, anchor_x="center", bold=True)
+
+                    # 3. Cacheamos y dibujamos el Sprite
+                    if not hasattr(self, '_cached_q_img_path') or self._cached_q_img_path != img_path:
+                        try:
+                            self._q_img_list = arcade.SpriteList()
+                            self._cached_q_img = arcade.Sprite(img_path)
+                            self._q_img_list.append(self._cached_q_img)
+                            self._cached_q_img_path = img_path
+                        except Exception as e:
+                            print(f"ERROR PREGUNTA: No se encontró -> {img_path}")
+                            self._cached_q_img = None
+                            self._cached_q_img_path = img_path
+
+                    if getattr(self, '_cached_q_img', None):
+                        # Asignamos posición y escala a la imagen
+                        self._cached_q_img.center_x = q_card_cx
+                        self._cached_q_img.center_y = q_card_cy + q_card_h * 0.20
+                        self._cached_q_img.scale = 1.0 * q_scale * 0.8
+                        self._q_img_list.draw()
+
+            # --- LÓGICA ORIGINAL DE GRAMÁTICA ---
+            else:
+                self._txt_english.color = (70, 130, 200) 
+                
+                self._txt_spanish.text  = f"Spanish: {sentence_data.get('spanish', '')}"
+                self._txt_english.text  = f"English: {self.constructed_sentence} ..."
+                
+                self._txt_spanish.x = 20 + ox
+                self._txt_spanish.y = H - 40 + oy
+                self._txt_english.x = 20 + ox
+                self._txt_english.y = H - 70 + oy
+                
+                self._txt_spanish.draw()
+                self._txt_english.draw()
+                
+        # ── 3. Palabras cayendo ──
         for word in self.word_list:
             word.draw_text()
 
-        # --- 4. INTERFAZ SUPERIOR (Textos y Datos) ---
-        if self.current_sentence_idx < len(self.current_sentences):
-            sentence_data = self.current_sentences[self.current_sentence_idx]
-            arcade.draw_text(
-                f"Español: {sentence_data['spanish']}",
-                20, H - 40,
-                arcade.color.WHITE, 18, font_name="Arial"
+        # ── 4. Zona hitbox encima de las palabras ──
+        hx0 = 10 + ox
+        hx1 = W - 10 + ox
+        hy0 = HITBOX_Y - self.hitbox_height / 2 + oy
+        hy1 = HITBOX_Y + self.hitbox_height / 2 + oy
+        hcx = (hx0 + hx1) / 2
+        hcy = (hy0 + hy1) / 2
+        hw  = hx1 - hx0
+        hh  = hy1 - hy0
+
+        # Frosted glass: capas semitransparentes para simular blur
+        arcade.draw_lrbt_rectangle_filled(hx0, hx1, hy0, hy1, (255, 255, 255, 30))
+        arcade.draw_lrbt_rectangle_filled(hx0 + 4, hx1 - 4, hy0 + 4, hy1 - 4, (255, 255, 255, 35))
+        arcade.draw_lrbt_rectangle_filled(hx0 + 8, hx1 - 8, hy0 + 8, hy1 - 8, (255, 255, 255, 40))
+
+        # Sombra superior (borde difuminado arriba)
+        for i in range(8):
+            alpha = int(18 - i * 2)
+            arcade.draw_lrbt_rectangle_filled(
+                hx0, hx1,
+                hy1 - i, hy1 + 1,
+                (180, 190, 220, alpha)
             )
+
+        # Línea punteada (borde de la zona)
+        dash_len, gap_len = 12, 7
+        # Top
+        x = hx0
+        while x < hx1:
+            arcade.draw_line(x, hy1, min(x + dash_len, hx1), hy1, (160, 170, 200, 160), 2)
+            x += dash_len + gap_len
+        # Bottom
+        x = hx0
+        while x < hx1:
+            arcade.draw_line(x, hy0, min(x + dash_len, hx1), hy0, (160, 170, 200, 160), 2)
+            x += dash_len + gap_len
+        # Left
+        y = hy0
+        while y < hy1:
+            arcade.draw_line(hx0, y, hx0, min(y + dash_len, hy1), (160, 170, 200, 160), 2)
+            y += dash_len + gap_len
+        # Right
+        y = hy0
+        while y < hy1:
+            arcade.draw_line(hx1, y, hx1, min(y + dash_len, hy1), (160, 170, 200, 160), 2)
+            y += dash_len + gap_len
+
+        # ── 5. Círculos A/B/X/Y encima de todo ──
+        circle_r = 26
+        circle_y = hcy
+        for lane in range(1, LANES + 1):
+            lx = (lane - 0.5) * lane_width + ox
+            color = LANE_COLORS[lane]
+            arcade.draw_circle_filled(lx, circle_y, circle_r, (*color, 230))
+            arcade.draw_circle_outline(lx, circle_y, circle_r, (255, 255, 255, 200), 3)
             arcade.draw_text(
-                f"Inglés: {self.constructed_sentence} ...",
-                20, H - 70,
-                arcade.color.YELLOW, 20, bold=True, font_name="Arial"
+                LANE_LETTERS[lane], lx, circle_y,
+                (255, 255, 255), 17,
+                anchor_x="center", anchor_y="center", bold=True
             )
-        # Score (Alineado a la derecha)
+
+        # ── 6. Partículas ──
+        self.particle_system.draw()
+
+        # ── 7. Preview overlay: oración grande durante countdown ──
+        if self.sentence_preview_timer > 0 and self.current_sentence_idx < len(self.current_sentences):
+            self._draw_sentence_preview(W, H)
+
+    def _draw_sentence_preview(self, W, H):
+        """Muestra la oración con ajuste de línea automático y escalado de fuente."""
+        sentence_data = self.current_sentences[self.current_sentence_idx]
+        spanish_text  = sentence_data['spanish']
+        cx, cy = W / 2, H / 2
+
+        # 1. Fondo semitransparente oscuro
+        arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (20, 25, 40, 180))
+
+        # 2. Configuración de la Card central
+        # Aumentamos un poco el alto para dar margen a las preguntas largas
+        card_w = min(W * 0.75, 850)
+        card_h = max(int(H * 0.35), 220)
+        _rr_fill(cx, cy, card_w, card_h, 24, (255, 255, 255, 245))
+
+        # 3. Label dinámico según el modo
+        header_label = "RETO DE ATENCIÓN" if self.selected_theme == "atencion" else "TRANSLATE THIS SENTENCE"
         arcade.draw_text(
-            f"Puntaje: {self.score}",
-            W - 220, H - 40,
-            arcade.color.YELLOW, 18, bold=True, font_name="Arial"
+            header_label,
+            cx, cy + card_h * 0.38,
+            (140, 150, 180), int(max(H * 0.016, 12)),
+            anchor_x="center", bold=True
         )
 
-        # Vidas
-        arcade.draw_text(
-            "Vidas: " + "❤" * self.lives,
-            20, H - 105,
-            arcade.color.PINK, 18, bold=True, font_name="Arial"
+        # 4. Oración con ajuste de línea (Multiline)
+        max_width = card_w - 100  # Margen interno de la card
+        base_font_size = int(max(H * 0.045, 28))
+        
+        # Reducir fuente si el texto es muy largo antes de crear el objeto
+        if len(spanish_text) > 60:
+            base_font_size = int(base_font_size * 0.8)
+
+        preview_text = arcade.Text(
+            spanish_text,
+            cx, cy + card_h * 0.05,
+            (25, 35, 75),
+            font_size=base_font_size,
+            width=max_width,
+            multiline=True,
+            align="center",
+            anchor_x="center",
+            anchor_y="center",
+            bold=True
         )
 
-        # --- 5. BOTÓN REGRESAR (Pausa) ---
-        # Va al final absoluto para que siempre se vea por encima de todo.
-        # Lo puse un poco más abajo (H-160 a H-120) para que no choque con los textos de arriba.
-        self.back_btn_rect = (20, 130, H - 160, H - 120) 
+        # Si aún con multiline se pasa del alto de la card, bajamos la fuente dinámicamente
+        while preview_text.content_height > card_h * 0.6 and preview_text.font_size > 14:
+            preview_text.font_size -= 2
+
+        preview_text.draw()
+
+        # 5. Barra de countdown (Progress bar)
+        bar_w = card_w * 0.70
+        bar_h = 6
+        bar_y = cy - card_h * 0.38
+        bar_x0 = cx - bar_w / 2
         
-        arcade.draw_lrbt_rectangle_filled(*self.back_btn_rect, (180, 50, 50, 220))
-        arcade.draw_lrbt_rectangle_outline(*self.back_btn_rect, arcade.color.WHITE, 2)
-        
-        arcade.draw_text(
-            "< VOLVER", 
-            75, H - 140, # Coordenada Y en el centro matemático del botón
-            arcade.color.WHITE, 
-            14, 
-            anchor_x="center", anchor_y="center", 
-            bold=True, font_name="Arial"
+        # Asumiendo que el timer dura 2 segundos por defecto
+        ratio = min(max(self.sentence_preview_timer / 2.0, 0), 1)
+
+        # Fondo de la barra
+        arcade.draw_lrbt_rectangle_filled(
+            bar_x0, bar_x0 + bar_w, bar_y - bar_h/2, bar_y + bar_h/2,
+            (230, 235, 240)
         )
-        
-    def draw_pause_menu(self):
+        # Progreso (Cyan/Azul)
+        if ratio > 0:
+            arcade.draw_lrbt_rectangle_filled(
+                bar_x0, bar_x0 + bar_w * ratio, bar_y - bar_h/2, bar_y + bar_h/2,
+                (70, 160, 220)
+            )
+            
+    def _init_result_buttons(self):
         W, H = self.width, self.height
-        
-        # Fondo oscuro semi-transparente para oscurecer la partida
-        arcade.draw_lrbt_rectangle_filled(0, W, 0, H, (0, 0, 0, 180))
-
-        # Títulos
-        arcade.draw_text("PARTIDA PAUSADA", W/2, H/2 + 60, arcade.color.YELLOW, 30, 
-                         anchor_x="center", font_name="Arial", bold=True)
-        arcade.draw_text("¿Seguro que quieres salir?", W/2, H/2 + 20, arcade.color.WHITE, 16, 
-                         anchor_x="center", font_name="Arial")
-
-        # Áreas de los botones SI / NO
-        self.btn_si_rect = (W/2 - 110, W/2 - 10, H/2 - 60, H/2 - 20)
-        self.btn_no_rect = (W/2 + 10, W/2 + 110, H/2 - 60, H/2 - 20)
-
-        # Dibujar botón "SÍ" (CORREGIDO con Arial)
-        arcade.draw_lrbt_rectangle_filled(*self.btn_si_rect, arcade.color.CORAL)
-        arcade.draw_text("SÍ", W/2 - 60, H/2 - 40, arcade.color.WHITE, 14, 
-                         anchor_x="center", anchor_y="center", bold=True, font_name="Arial")
-
-        # Dibujar botón "NO" (CORREGIDO con Arial)
-        arcade.draw_lrbt_rectangle_filled(*self.btn_no_rect, arcade.color.PASTEL_GREEN)
-        arcade.draw_text("NO", W/2 + 60, H/2 - 40, arcade.color.BLACK, 14, 
-                         anchor_x="center", anchor_y="center", bold=True, font_name="Arial")
+        cx = W / 2
+        bw = max(int(W * 0.13), 155)
+        bh = max(int(H * 0.058), 44)
+        gap = max(int(W * 0.02), 16)
+        y_btn = H * 0.16
+        self._result_btn_back  = (cx - gap/2 - bw, cx - gap/2,      y_btn - bh/2, y_btn + bh/2)
+        self._result_btn_retry = (cx + gap/2,       cx + gap/2 + bw, y_btn - bh/2, y_btn + bh/2)
 
     def draw_gameover(self):
         W, H = self.width, self.height
-        cx, cy = W / 2, H / 2
+        cx = W / 2
 
-        arcade.draw_text(
-            "FIN DEL JUEGO",
-            cx,
-            cy + 50,
-            arcade.color.GREEN,
-            30,
-            anchor_x="center"
-        )
-        arcade.draw_text(
-            f"Puntaje Final: {self.score}",
-            cx,
-            cy,
-            arcade.color.WHITE,
-            20,
-            anchor_x="center"
-        )
-        arcade.draw_text(
-            "Enter para Menú",
-            cx,
-            cy - 60,
-            arcade.color.GRAY,
-            14,
-            anchor_x="center"
-        )
+        # ── Título ──
+        arcade.draw_text("GRAMMAR FLOW", cx, H * 0.88,
+                         (25, 35, 75), int(max(H * 0.045, 26)),
+                         anchor_x="center", bold=True)
+        arcade.draw_text("¡GAME OVER!", cx, H * 0.81,
+                         (255, 255, 255), int(max(H * 0.022, 13)),
+                         anchor_x="center", bold=True)
+        # Pill de subtítulo
+        pill_w, pill_h = max(int(W * 0.22), 240), max(int(H * 0.038), 28)
+        _rr_fill(cx, H * 0.81, pill_w, pill_h, pill_h / 2, (70, 140, 215))
+        arcade.draw_text("¡GAME OVER!", cx, H * 0.81,
+                         (255, 255, 255), int(max(H * 0.020, 12)),
+                         anchor_x="center", anchor_y="center", bold=True)
 
-        # Mensaje útil si se quedó sin data por filtro
-        if self.current_state == STATE_GAMEOVER and not self.current_sentences:
-            arcade.draw_text(
-                "No hay oraciones para esa selección.",
-                cx,
-                cy - 95,
-                arcade.color.ORANGE,
-                14,
-                anchor_x="center"
-            )
+        # ── Card blanca central ──
+        card_w = min(W * 0.50, 560)
+        card_h = H * 0.52
+        card_cy = H * 0.48
+        _rr_fill(cx, card_cy, card_w, card_h, 22, (255, 255, 255, 240))
+
+        # Puntaje grande
+        arcade.draw_text("YOUR SCORE", cx, card_cy + card_h * 0.36,
+                         (130, 135, 155), int(max(H * 0.018, 11)),
+                         anchor_x="center", bold=True)
+        arcade.draw_text(f"{self.score:,}", cx, card_cy + card_h * 0.18,
+                         (50, 190, 100), int(max(H * 0.075, 44)),
+                         anchor_x="center", bold=True)
+
+        # ── 3 stats: Aciertos / Errores / Combo máx ──
+        stat_y = card_cy - card_h * 0.08
+        stat_w = card_w * 0.25
+        stat_h = card_h * 0.28
+        stat_gap = card_w * 0.05
+        positions = [
+            cx - stat_w - stat_gap,
+            cx,
+            cx + stat_w + stat_gap,
+        ]
+        stat_data = [
+            ("HITS", str(self.hits),      (50, 190, 100)),
+            ("ERRORs",  str(self.errors),     (220, 80, 90)),
+            ("MAX COMBO",f"x{self.max_combo}", (70, 140, 215)),
+        ]
+        for (sx, (label, value, color)) in zip(positions, stat_data):
+            _rr_fill(sx, stat_y, stat_w, stat_h, 12, (245, 246, 250))
+            arcade.draw_text(label, sx, stat_y + stat_h * 0.22,
+                             (150, 155, 170), int(max(H * 0.015, 10)),
+                             anchor_x="center", bold=True)
+            arcade.draw_text(value, sx, stat_y - stat_h * 0.08,
+                             color, int(max(H * 0.038, 22)),
+                             anchor_x="center", anchor_y="center", bold=True)
+
+        # ── Botones ──
+        self._init_result_buttons()
+
+        # Volver al menú (izquierda, gris)
+        if self._result_btn_back:
+            l, r, b, t = self._result_btn_back
+            bcx, bcy = (l+r)/2, (b+t)/2
+            bw, bh2 = r-l, t-b
+            _rr_fill(bcx, bcy, bw, bh2, bh2/2, (155, 160, 175))
+            arcade.draw_text("◀  Menu", bcx, bcy,
+                             (255, 255, 255), 14,
+                             anchor_x="center", anchor_y="center", bold=True)
+
+        # Reiniciar (derecha, dorado)
+        if self._result_btn_retry:
+            l, r, b, t = self._result_btn_retry
+            bcx, bcy = (l+r)/2, (b+t)/2
+            bw, bh2 = r-l, t-b
+            _rr_fill(bcx, bcy, bw, bh2, bh2/2, (240, 185, 40))
+            arcade.draw_text("Retry  ▶", bcx, bcy,
+                             (40, 30, 10), 14,
+                             anchor_x="center", anchor_y="center", bold=True)
 
     # -------------------------
     # UPDATE / INPUT
     # -------------------------
     def on_update(self, delta_time):
-        # 1. Animaciones globales (ocurren incluso si el juego está en pausa)
         if self.flash_alpha > 0:
-            self.flash_alpha -= 15 # Aumentado a 15 para un flash más rápido y dinámico
+            self.flash_alpha -= 10
 
-        # 2. EL CONGELADOR DE TIEMPO (La Pausa)
-        # Si NO estamos en medio de la partida (ej. estamos en Pausa, Menú, o Game Over), 
-        # cortamos la función aquí. Las palabras dejan de caer.
+        if self.shake_frames > 0:
+            self.shake_frames -= 1
+
+        # Pulso oscilante para efectos de tier
+        self.pulse_t = (self.pulse_t + 0.18) % (2 * math.pi)
+
+        # Partículas ambientales según tier
+        if self.current_state == STATE_GAME and self.combo_tier > 0:
+            self.ambient_timer += 1
+            spawn_rate = 3 if self.combo_tier == 2 else 5
+            if self.ambient_timer >= spawn_rate:
+                self.ambient_timer = 0
+                self.particle_system.spawn_ambient(self.combo_tier, self.width, self.height)
+
+        self.particle_system.update()
+
         if self.current_state != STATE_GAME:
             return
 
-        # --- 3. LÓGICA DEL JUEGO ACTIVO (Solo corre si STATE_GAME es verdadero) ---
-        
-        # Actualiza las coordenadas de caída de las palabras
+        # ── Preview de oración: countdown antes de spawnear ──
+        if self.sentence_preview_timer > 0:
+            self.sentence_preview_timer -= delta_time
+            if self.sentence_preview_timer <= 0:
+                self.sentence_preview_timer = 0.0
+                self._do_spawn_wave()
+            return  # no actualizar palabras ni detectar misses durante preview
+
         self.word_list.update(delta_time)
 
-        # Si la palabra correcta salió de pantalla por debajo (Y < 0) sin ser elegida -> miss
+        # Si la correcta salió de pantalla sin ser elegida -> miss
         wave_missed = False
         for word in self.word_list:
             if word.is_correct and word.center_y < 0:
                 wave_missed = True
 
-        # Aplicar el castigo si dejamos pasar la palabra
         if wave_missed:
             self.lives -= 1
+            self.errors += 1
+            self.combo = 0 # <--- Reseteamos el combo a cero inmediatamente
+            self._update_speed_by_combo()
+            self._update_combo_tier()
             self.trigger_flash(is_success=False)
-            
+            self.trigger_shake()
             if self.lives <= 0:
                 self.current_state = STATE_GAMEOVER
                 return
-                
-            self.advance_wave(word_chosen_text="[MISSED]")
+            
+            # CAMBIO AQUÍ: Avisamos explícitamente que fue un error (False)
+            self.advance_wave(word_chosen_text="[MISSED]", was_correct=False)
 
     def on_key_press(self, key, modifiers):
         # Toggle fullscreen
@@ -462,10 +850,12 @@ class GrammarGame(arcade.Window):
             self.set_fullscreen(not self.fullscreen)
             return
 
-        # START -> MENU
+        # START -> MENU o SALIR
         if self.current_state == STATE_START:
             if key in (arcade.key.KEY_1, arcade.key.ENTER):
                 self.current_state = STATE_MENU
+            elif key == arcade.key.ESCAPE:
+                arcade.exit()
             return
 
         if self.current_state == STATE_MENU:
@@ -474,9 +864,14 @@ class GrammarGame(arcade.Window):
 
         elif self.current_state == STATE_GAMEOVER:
             if key == arcade.key.ENTER:
+                self.setup_game(self.selected_tense, self.selected_theme)
+            elif key == arcade.key.ESCAPE:
                 self.current_state = STATE_MENU
 
         elif self.current_state == STATE_GAME:
+            # No aceptar input durante el preview de oración
+            if self.sentence_preview_timer > 0:
+                return
             lane_pressed = 0
             if key == arcade.key.KEY_1:
                 lane_pressed = 1
@@ -491,99 +886,119 @@ class GrammarGame(arcade.Window):
                 self.check_collision(lane_pressed)
 
     def on_mouse_press(self, x, y, button, modifiers):
-        # --- 1. BOTÓN "X" GLOBAL DE SALIDA ---
-        # Funciona en CUALQUIER pantalla
-        l = self.width - 50
-        r = self.width - 10
-        b = self.height - 50
-        t = self.height - 10
-        
-        if l <= x <= r and b <= y <= t:
-            arcade.exit() # Cierra el juego inmediatamente
+        # Pantalla de inicio
+        if self.current_state == STATE_START:
+            if self._start_btn_play and self._point_in_rect(x, y, self._start_btn_play):
+                self.current_state = STATE_MENU
+            elif self._start_btn_quit and self._point_in_rect(x, y, self._start_btn_quit):
+                arcade.exit()
             return
 
-        # --- 2. LÓGICA DURANTE EL JUEGO (Botón de Pausa) ---
-        if self.current_state == STATE_GAME:
-            # Comprobamos si el jugador hace clic en el botón "< VOLVER"
-            if hasattr(self, 'back_btn_rect') and self._point_in_rect(x, y, self.back_btn_rect):
-                self.current_state = STATE_PAUSE
+        # Pantalla de resultados
+        if self.current_state == STATE_GAMEOVER:
+            if self._result_btn_back and self._point_in_rect(x, y, self._result_btn_back):
+                self.current_state = STATE_MENU
+            elif self._result_btn_retry and self._point_in_rect(x, y, self._result_btn_retry):
+                self.setup_game(self.selected_tense, self.selected_theme)
             return
 
-        # --- 3. LÓGICA EN EL MENÚ DE PAUSA ---
-        if self.current_state == STATE_PAUSE:
-            # Comprobamos si hace clic en "SÍ" o "NO"
-            if hasattr(self, 'btn_si_rect') and self._point_in_rect(x, y, self.btn_si_rect):
-                self.current_state = STATE_MENU # Cancela la partida y vuelve al menú
-            elif hasattr(self, 'btn_no_rect') and self._point_in_rect(x, y, self.btn_no_rect):
-                self.current_state = STATE_GAME # Reanuda la partida donde se quedó
-            return
-
-        # --- 4. LÓGICA DEL MENÚ PRINCIPAL ---
-        # Si no estamos en el menú, no evaluamos lo que sigue
         if self.current_state != STATE_MENU:
             return
 
-        # Click en opciones de dificultad/tema
+        # Click en opciones
         for btn in self.menu_buttons:
             if self._point_in_rect(x, y, btn["rect"]):
                 if btn["enabled"]:
                     self._set_selected_id(btn["group"], btn["id"])
                 return
 
-        # Click en el botón de ¡EMPEZAR!
+        # Click en empezar
         if self.start_button and self._point_in_rect(x, y, self.start_button["rect"]):
             self.setup_game(self.selected_tense, self.selected_theme)
+
+        # Click en menú principal
+        if self.menu_back_button and self._point_in_rect(x, y, self.menu_back_button["rect"]):
+            self.current_state = STATE_START
 
     # -------------------------
     # COLLISION / GAME LOGIC
     # -------------------------
     def check_collision(self, lane):
         hit_something = False
-
         for word in self.word_list:
             if word.lane == lane:
                 distance_y = abs(word.center_y - HITBOX_Y)
-
-                # ✅ Hitbox real: ahora usa self.hitbox_height
                 if distance_y <= (self.hitbox_height / 2):
                     hit_something = True
-
                     if word.is_correct:
                         self.score += 100
+                        self.hits += 1
                         self.trigger_flash(is_success=True)
-                        self.advance_wave(word_chosen_text=word.text)
+                        # AQUÍ PASAMOS TRUE
+                        self.advance_wave(word_chosen_text=word.text, was_correct=True)
                     else:
                         self.score -= 50
                         self.lives -= 1
+                        self.errors += 1
+                        self.combo = 0 
                         self.trigger_flash(is_success=False)
+                        self.trigger_shake()
+                        
                         if self.lives <= 0:
                             self.current_state = STATE_GAMEOVER
                             return
-                        self.advance_wave(word_chosen_text=f"({word.text})")
-                    break
+                        
+                        # CAMBIO AQUÍ: Avisamos explícitamente que fue un error (False)
+                        self.advance_wave(word_chosen_text=f"({word.text})", was_correct=False)
 
-        if not hit_something:
-            self.score -= 10
-            self.lives -= 1
-            self.trigger_flash(is_success=False)
-            if self.lives <= 0:
-                self.current_state = STATE_GAMEOVER
-
-    def advance_wave(self, word_chosen_text):
-        self.constructed_sentence += " " + word_chosen_text
+    def advance_wave(self, word_chosen_text, was_correct=True):
+        # Evitamos llenar la oración con rutas de imágenes .png si estamos en modo atencion
+        if not word_chosen_text.lower().endswith('.png'):
+            self.constructed_sentence += " " + word_chosen_text
+            
         sentence = self.current_sentences[self.current_sentence_idx]
 
         if self.current_wave_idx < len(sentence["waves"]) - 1:
             self.current_wave_idx += 1
             self.spawn_wave()
         else:
+            # EL FILTRO DEFINITIVO:
+            if was_correct:
+                self.combo += 1
+                bonus = 50 * self.combo
+                self.score += bonus
+                
+                if self.combo >= 3:
+                    self.particle_system.spawn(self.combo, self.width, HITBOX_Y)
+            else:
+                # Si llegamos aquí por un error o un miss, NO hay bono y el combo muere
+                self.combo = 0
+
+            # Actualizar récords y tiers
+            self._update_speed_by_combo()
+            self._update_combo_tier()
+            if self.combo > self.max_combo:
+                self.max_combo = self.combo
+
+            # Preparar siguiente oración
             self.current_sentence_idx += 1
             self.current_wave_idx = 0
+            self.constructed_sentence = "" # <--- LIMPIAR para la nueva pregunta
+
+            # Si ya usamos todas las oraciones, volver a mezclar
+            if self.current_sentence_idx >= len(self.current_sentences):
+                random.shuffle(self.current_sentences)
+                self.current_sentence_idx = 0
+
             self.spawn_wave()
 
     def trigger_flash(self, is_success):
         self.flash_alpha = 150
         self.flash_color = arcade.color.NEON_GREEN if is_success else arcade.color.RED
+
+    def trigger_shake(self):
+        """Activa el screen shake por 8 frames."""
+        self.shake_frames = 8
 
     # -------------------------
     # MENU UI HELPERS
@@ -595,75 +1010,69 @@ class GrammarGame(arcade.Window):
         W, H = self.width, self.height
         cx = W / 2
 
-        # Tamaños responsivos
-        gap = max(int(W * 0.02), 14)
-        h_small = max(int(H * 0.05), 34)
-        h_big = max(int(H * 0.075), 52)
+        gap    = max(int(W * 0.016), 12)
+        h_pill = max(int(H * 0.038), 30)   # dificultad — pill pequeño
+        h_card = max(int(H * 0.055), 40)   # tense / theme — card mediana
+        w_diff = max(int(W * 0.11),  95)   # ancho pill dificultad
+        w_big  = max(int(W * 0.17), 150)   # ancho card tense/theme
 
-        w_diff = max(int(W * 0.14), 120)       # dificultad
-        w_big = max(int(W * 0.20), 180)        # tense / theme
-
-        # --- CORRECCIÓN 1: Ajuste de alturas para subir todo un poco ---
-        y_diff = H * 0.65
-        y_tense = H * 0.47
-        y_theme = H * 0.29
+        y_diff  = H * 0.66
+        y_tense = H * 0.48
+        y_theme = H * 0.31
 
         self.menu_y["difficulty"] = y_diff
-        self.menu_y["tense"] = y_tense
-        self.menu_y["theme"] = y_theme
+        self.menu_y["tense"]      = y_tense
+        self.menu_y["theme"]      = y_theme
 
-        # --- CORRECCIÓN 2: Función interna para centrado perfecto ---
-        def centrar_3_botones(group, items, y, w, h):
-            # offsets: mueve el botón 0 a la izq, el 1 se queda en el centro, el 2 a la der
-            offsets = [-(w + gap), 0, (w + gap)]
-            for i, it in enumerate(items):
-                btn_cx = cx + offsets[i]
-                l = btn_cx - w / 2
-                r = btn_cx + w / 2
-                b = y - h / 2
-                t = y + h / 2
-                self.menu_buttons.append({
-                    "group": group,
-                    "id": it["id"],
-                    "label": it["label"],
-                    "enabled": it["enabled"],
-                    "rect": (l, r, b, t),
-                })
-
-        # Dificultad
         diff_items = [
-            {"id": "facil", "label": "Fácil", "enabled": True},
-            {"id": "normal", "label": "Normal", "enabled": True},
-            {"id": "dificil", "label": "Difícil", "enabled": False},
+            {"id": "facil",   "label": "Easy",   "enabled": True},
+            {"id": "normal",  "label": "Normal",  "enabled": True},
+            {"id": "dificil", "label": "Hard", "enabled": False},
         ]
-        centrar_3_botones("difficulty", diff_items, y_diff, w_diff, h_small)
+        self._add_row_buttons("difficulty", diff_items, y_diff, w_diff, h_pill, gap,
+                              cx - (3 * w_diff + 2 * gap) / 2)
 
-        # Tiempo gramatical
         tense_items = [
-            {"id": "presente_simple", "label": "Presente", "enabled": True},
-            {"id": "pasado", "label": "Pasado", "enabled": False},
-            {"id": "futuro", "label": "Futuro", "enabled": False},
+            {"id": "presente_simple", "label": "Present", "enabled": True},
+            {"id": "pasado",          "label": "Past",   "enabled": False},
+            {"id": "futuro",          "label": "Future",   "enabled": False},
         ]
-        centrar_3_botones("tense", tense_items, y_tense, w_big, h_big)
+        self._add_row_buttons("tense", tense_items, y_tense, w_big, h_card, gap,
+                              cx - (3 * w_big + 2 * gap) / 2)
 
-        # Tema
+        # --- SECCIÓN EDITADA ---
+        w_theme = max(int(W * 0.13), 119)
+        
         theme_items = [
-            {"id": "comida", "label": "Comida", "enabled": True},
-            {"id": "separacion_residuos", "label": "Separación de residuos", "enabled": True},
-            {"id": "viajes", "label": "Viajes", "enabled": False},
+            {"id": "comida",             "label": "Food",                "enabled": True},
+            {"id": "separacion_residuos","label": "Waste",               "enabled": True},
+            {"id": "viajes",             "label": "Travel",              "enabled": False},
+            {"id": "atencion",           "label": "Focus",               "enabled": True}, # <- NUEVO BOTÓN
         ]
-        centrar_3_botones("theme", theme_items, y_theme, w_big, h_big)
+        # Cambiamos las matemáticas para centrar 4 botones (4 de ancho + 3 huecos)
+        self._add_row_buttons("theme", theme_items, y_theme, w_theme, h_card, gap,
+                              cx - (4 * w_theme + 3 * gap) / 2)
+        # -----------------------
 
-        # --- CORRECCIÓN 3: Botón empezar anclado más arriba (14% de la altura) ---
-        y_start = H * 0.14  
-        w_start = max(int(W * 0.18), 220)
-        h_start = max(int(H * 0.07), 55)
+        # Botones inferiores: "Menu Principal" (izq) y "¡EMPEZAR!" (der)
+        y_start  = H * 0.14
+        h_start  = max(int(H * 0.058), 44)
+        w_start  = max(int(W * 0.14), 170)
+        btn_gap  = max(int(W * 0.02), 16)
 
-        l = cx - w_start / 2
-        r = cx + w_start / 2
+        # Botón izquierdo: Menu Principal
+        l_menu = cx - btn_gap / 2 - w_start
+        r_menu = cx - btn_gap / 2
+        b_menu = y_start - h_start / 2
+        t_menu = y_start + h_start / 2
+        self.menu_back_button = {"rect": (l_menu, r_menu, b_menu, t_menu)}
+
+        # Botón derecho: Empezar
+        l = cx + btn_gap / 2
+        r = cx + btn_gap / 2 + w_start
         b = y_start - h_start / 2
         t = y_start + h_start / 2
-        self.start_button = {"rect": (l, r, b, t), "label": "¡EMPEZAR!"}
+        self.start_button = {"rect": (l, r, b, t), "label": "¡START!"}
 
     def _add_row_buttons(self, group, items, y, w, h, gap, start_x):
         x = start_x
@@ -704,40 +1113,68 @@ class GrammarGame(arcade.Window):
 
     def _draw_button(self, btn):
         l, r, b, t = btn["rect"]
-        enabled = btn["enabled"]
+        cx = (l + r) / 2
+        cy = (b + t) / 2
+        w  = r - l
+        h  = t - b
+        enabled  = btn["enabled"]
         selected = (btn["id"] == self._get_selected_id(btn["group"]))
+        group    = btn["group"]
 
-        if enabled:
-            arcade.draw_lrbt_rectangle_filled(l, r, b, t, arcade.color.DARK_SLATE_GRAY)
+        if group == "difficulty":
+            radius = h / 2
+            if not enabled:
+                _rr_fill(cx, cy, w, h, radius, (235, 236, 240))
+                text_color = (190, 192, 200)
+            elif selected:
+                colors = {"facil": (50, 190, 100), "normal": (70, 140, 215), "dificil": (220, 80, 90)}
+                _rr_fill(cx, cy, w, h, radius, colors.get(btn["id"], (70, 140, 215)))
+                text_color = (255, 255, 255)
+            else:
+                colors = {"facil": (50, 190, 100), "normal": (70, 140, 215), "dificil": (220, 80, 90)}
+                c = colors.get(btn["id"], (160, 165, 185))
+                _rr_border(cx, cy, w, h, radius, c, lw=2)
+                text_color = c
         else:
-            arcade.draw_lrbt_rectangle_filled(l, r, b, t, arcade.color.DIM_GRAY)
-
-        border_color = arcade.color.CYAN if selected else arcade.color.LIGHT_GRAY
-        arcade.draw_lrbt_rectangle_outline(l, r, b, t, border_color, 2)
+            radius = 12
+            if not enabled:
+                _rr_fill(cx, cy, w, h, radius, (242, 243, 246))
+                text_color = (190, 192, 200)
+            elif selected:
+                _rr_border(cx, cy, w, h, radius, (70, 140, 215), lw=2)
+                text_color = (70, 140, 215)
+            else:
+                _rr_border(cx, cy, w, h, radius, (210, 213, 222), lw=2)
+                text_color = (80, 90, 115)
 
         label = btn["label"] + ("" if enabled else " 🔒")
         arcade.draw_text(
-            label,
-            (l + r) / 2,
-            (b + t) / 2,
-            arcade.color.WHITE,
-            14,
-            anchor_x="center",
-            anchor_y="center",
-            font_name="Arial"   # <--- AGREGA ESTO
+            label, cx, cy, text_color, 15,
+            anchor_x="center", anchor_y="center",
+            bold=True
         )
 
     def _draw_start_button(self):
-        l, r, b, t = self.start_button["rect"]
-        arcade.draw_lrbt_rectangle_filled(l, r, b, t, arcade.color.GOLD)
-        arcade.draw_lrbt_rectangle_outline(l, r, b, t, arcade.color.WHITE, 2)
-        arcade.draw_text(
-            self.start_button["label"],
-            (l + r) / 2,
-            (b + t) / 2,
-            arcade.color.BLACK,
-            16,
-            anchor_x="center",
-            anchor_y="center",
-            bold=True
-        )
+        # ── Botón izquierdo: Menú Principal (gris, estilo SALIR) ──
+        if self.menu_back_button:
+            l, r, b, t = self.menu_back_button["rect"]
+            cx2 = (l + r) / 2;  cy2 = (b + t) / 2
+            w2 = r - l;          h2 = t - b
+            _rr_fill(cx2, cy2, w2, h2, h2 / 2, (155, 160, 175))
+            arcade.draw_text(
+                "◀  Menu", cx2, cy2,
+                (255, 255, 255), 15,
+                anchor_x="center", anchor_y="center", bold=True
+            )
+
+        # ── Botón derecho: ¡EMPEZAR! (dorado) ──
+        if self.start_button:
+            l, r, b, t = self.start_button["rect"]
+            cx = (l + r) / 2;  cy = (b + t) / 2
+            w  = r - l;         h  = t - b
+            _rr_fill(cx, cy, w, h, h / 2, (240, 185, 40))
+            arcade.draw_text(
+                "¡STAR!  ▶", cx, cy,
+                (40, 30, 10), 15,
+                anchor_x="center", anchor_y="center", bold=True
+            )

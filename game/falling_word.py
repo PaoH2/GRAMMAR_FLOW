@@ -1,11 +1,48 @@
 import arcade
 from config import BASE_FALL_SPEED, LANES
 
+LANE_COLORS = {
+    1: (50, 200, 100),
+    2: (230, 80, 100),
+    3: (70, 160, 220),
+    4: (230, 175, 45),
+}
+LANE_LETTERS = {1: "A", 2: "B", 3: "X", 4: "Y"}
+
+
+def draw_rounded_rect_filled(cx, cy, w, h, radius, color):
+    r = min(radius, w / 2, h / 2)
+    hw, hh = w / 2, h / 2
+    arcade.draw_lrbt_rectangle_filled(cx - hw, cx + hw, cy - hh + r, cy + hh - r, color)
+    arcade.draw_lrbt_rectangle_filled(cx - hw + r, cx + hw - r, cy - hh, cy + hh, color)
+    arcade.draw_circle_filled(cx - hw + r, cy - hh + r, r, color)
+    arcade.draw_circle_filled(cx + hw - r, cy - hh + r, r, color)
+    arcade.draw_circle_filled(cx - hw + r, cy + hh - r, r, color)
+    arcade.draw_circle_filled(cx + hw - r, cy + hh - r, r, color)
+
+
 class FallingWord(arcade.Sprite):
     def __init__(self, text, lane, is_correct):
-        super().__init__()
+        clean_text = text.strip()
+        self.is_image = clean_text.lower().endswith('.png')
 
-        self.text = text
+        # --- BLINDAJE Y ARCADE 3.0 ---
+        if self.is_image:
+            try:
+                super().__init__(clean_text)
+                # Creamos una lista propia para este sprite
+                self._image_list = arcade.SpriteList()
+                self._image_list.append(self)
+            except Exception as e:
+                print(f"❌ ERROR CAYENDO: No se encontró -> {clean_text}")
+                self.is_image = False
+                clean_text = "ERROR PNG"
+                super().__init__()
+        else:
+            super().__init__()
+        # -----------------------------
+
+        self.text = clean_text
         self.is_correct = is_correct
         self.lane = lane
 
@@ -14,71 +51,56 @@ class FallingWord(arcade.Sprite):
         H = window.height
 
         lane_width = W / LANES
-
-        self.center_x = (lane - 0.5) * lane_width
+        self.cx = (lane - 0.5) * lane_width
+        self.center_x = self.cx
         self.center_y = H + 50
-
         self.change_y = -BASE_FALL_SPEED
-        
-        # 1. Creamos la variable para guardar el tamaño ideal
-        self.font_size = 28
-        
-        # 2. Calculamos el tamaño UNA SOLA VEZ al instanciar la palabra
-        self._calculate_optimal_font_size(lane_width)
 
-    def _calculate_optimal_font_size(self, lane_width):
-        """ Calcula qué tamaño de fuente usar sin salirse del carril """
-        max_text_width = lane_width * 0.85
-        
-        while self.font_size > 14:
-            # arcade.Text es pesado, por eso lo hacemos solo al nacer
-            test_text = arcade.Text(
-                self.text, 0, 0, 
-                arcade.color.WHITE, 
-                self.font_size, 
-                bold=True
+        # Lógica de dibujado
+        if self.is_image:
+            max_w = lane_width * 0.70
+            if self.width > max_w:
+                self.scale = max_w / self.width
+        else:
+            font_size = 20
+            max_text_width = lane_width * 0.72
+            while font_size > 11:
+                t = arcade.Text(self.text, 0, 0, (30, 40, 80), font_size, bold=True)
+                if t.content_width <= max_text_width:
+                    break
+                font_size -= 1
+
+            self._font_size = font_size
+            self._card_w = max(t.content_width + 36, lane_width * 0.74)
+            self._card_h = font_size + 22
+            self._radius  = 12
+
+            self._label = arcade.Text(
+                self.text,
+                self.cx, self.center_y,
+                (30, 40, 80), font_size,
+                anchor_x="center", anchor_y="center",
+                bold=True,
             )
-            if test_text.content_width <= max_text_width:
-                break # Encontramos el tamaño perfecto, rompemos el ciclo
-            self.font_size -= 1
 
     def update(self, delta_time: float = 0):
-        # Movimiento normalizado
         self.center_y += self.change_y * delta_time * 60
 
     def draw_text(self):
-        window = arcade.get_window()
-        lane_width = window.width / LANES
-        cx = (self.lane - 0.5) * lane_width
+        if self.is_image:
+            # Dibujamos llamando a la lista, no a self.draw()
+            self._image_list.draw()
+        else:
+            cy = self.center_y
+            cx = self.cx
 
-        # --- NUEVO: ESTILO PIANO TILES ---
-        # 1. Definir el ancho y alto del "Tile"
-        tile_width = lane_width * 0.9  # Deja un pequeño margen lateral (5% de cada lado)
-        tile_height = 80 # Un alto fijo que se vea como una tecla
-        
-        # Calculamos los bordes del Tile
-        left = cx - (tile_width / 2)
-        right = cx + (tile_width / 2)
-        bottom = self.center_y - (tile_height / 2)
-        top = self.center_y + (tile_height / 2)
+            draw_rounded_rect_filled(cx + 2, cy - 3,
+                                     self._card_w + 4, self._card_h + 4,
+                                     self._radius, (160, 170, 200, 45))
+            draw_rounded_rect_filled(cx, cy,
+                                     self._card_w, self._card_h,
+                                     self._radius, (255, 255, 255, 230))
 
-        # 2. Dibujar la forma del Tile
-        # Usamos un color base llamativo, ej. Azul brillante. 
-        # (Más adelante puedes hacer que correctas e incorrectas sean de distinto color si quieres, o todas iguales para confundir)
-        arcade.draw_lrbt_rectangle_filled(left, right, bottom, top, arcade.color.BLUE_SAPPHIRE)
-        
-        # Opcional: Un pequeño borde interno para darle volumen (estilo tecla)
-        arcade.draw_lrbt_rectangle_outline(left, right, bottom, top, arcade.color.LIGHT_BLUE, 2)
-
-        # 3. Dibujar el texto (encima del Tile)
-        arcade.draw_text(
-            self.text,
-            cx,
-            self.center_y,
-            arcade.color.WHITE, # Letra blanca contrasta perfecto con el azul oscuro
-            self.font_size,
-            anchor_x="center",
-            anchor_y="center",
-            bold=True,
-            font_name="Arial"
-        )
+            self._label.x = cx
+            self._label.y = cy
+            self._label.draw()
